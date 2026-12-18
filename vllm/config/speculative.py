@@ -636,6 +636,10 @@ class SpeculativeConfig:
     """Whether to adaptively size the draft-verification budget from per-request
     confidence. Currently only supported for method="dspark"."""
 
+    enable_dp_joint_verification: bool = False
+    """Compare shared decode graphs across DP ranks for DSpark adaptive
+    verification. May add a CPU collective when local token budgets differ."""
+
     use_confidence_head: bool | None = None
     """Set to False to not build the draft checkpoint's confidence head, so
     adaptive verification uses the online acceptance estimator instead. By
@@ -792,6 +796,7 @@ class SpeculativeConfig:
             "synthetic_acceptance_rates",
             "synthetic_acceptance_length",
             "enable_adaptive_verification",
+            "enable_dp_joint_verification",
             "draft_early_exit",
             "draft_sample_method",
             "draft_temperature_scale",

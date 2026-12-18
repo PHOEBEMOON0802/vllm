@@ -23,6 +23,7 @@ from vllm.v1.worker.gpu.attn_utils import (
     get_query_lens_mismatch_unsupported_backend,
     get_varlen_cudagraph_unsupported_backend,
 )
+from vllm.v1.worker.gpu.spec_decode.dp_graph import VerificationPlan
 
 logger = init_logger(__name__)
 _PROFILE_REPLAYS = 5
@@ -294,6 +295,41 @@ class AdmittedDraftCounts:
 
 
 class AdaptiveVerificationManager:
+    _dp_graphs: np.ndarray | None = None
+    dp_plan: VerificationPlan | None = None
+
+    def configure_dp_graphs(
+        self, config: "VllmConfig", graphs: Iterable["BatchExecutionDescriptor"]
+    ) -> None:
+        spec = config.speculative_config
+        parallel = config.parallel_config
+        self._dp_graphs = None
+        if (
+            spec is None
+            or not spec.enable_dp_joint_verification
+            or spec.method != "dspark"
+            or self.num_bonus_tokens != 1
+            or not config.model_config.is_moe
+            or config.lora_config is not None
+            or parallel.data_parallel_size < 2
+            or parallel.tensor_parallel_size != 1
+            or parallel.pipeline_parallel_size != 1
+            or parallel.prefill_context_parallel_size != 1
+            or parallel.decode_context_parallel_size != 1
+            or parallel.enable_fault_tolerance
+        ):
+            return
+        sizes = {
+            desc.num_tokens
+            for desc in graphs
+            if desc.cg_mode == CUDAGraphMode.FULL
+            and desc.max_query_len == self.num_speculative_steps + 1
+            and desc.uniform_token_count is None
+            and desc.num_ubatches == 1
+        }
+        if len(sizes) > 1:
+            self._dp_graphs = np.asarray(sorted(sizes), dtype=np.int64)
+
     def __init__(
         self,
         req_states: "RequestState",
@@ -591,6 +627,16 @@ class AdaptiveVerificationManager:
             (draft_budget, draft_stop_threshold), src=0
         )
         self._batch_budget = (scheduled_drafts, num_non_draft_tokens, draft_budget)
+        if self._dp_graphs is not None:
+            self.dp_plan = None
+            if max_draft_budget and np.all(num_non_draft_tokens == 1):
+                self.dp_plan = VerificationPlan(
+                    self._dp_graphs,
+                    num_reqs,
+                    num_tokens_to_estimated_accepted_tokens,
+                    float(draft_cost_ms[num_reqs]),
+                    verify_cost_ms,
+                )
         return num_non_draft_tokens_total + draft_budget
 
     def refill_draft_budget(
@@ -601,7 +647,7 @@ class AdaptiveVerificationManager:
         *,
         decode_graph_eligible: bool,
     ) -> int:
-        """Admit more scheduled drafts within a DP-synced varlen decode graph."""
+        """Fit scheduled drafts to the DP-synced varlen decode graph."""
         batch_budget = self._batch_budget
         if (
             batch_budget is None
@@ -609,7 +655,7 @@ class AdaptiveVerificationManager:
             or not decode_graph_eligible
             or batch_desc.cg_mode != CUDAGraphMode.FULL
             or batch_desc.max_query_len is None
-            or num_tokens >= batch_desc.num_tokens
+            or num_tokens == batch_desc.num_tokens
         ):
             return num_tokens
         drafts, non_drafts, budget = batch_budget
@@ -619,7 +665,7 @@ class AdaptiveVerificationManager:
             self._max_total_logits - len(drafts) * self.num_bonus_tokens,
             batch_desc.num_tokens - num_non_draft_tokens,
         )
-        if budget_limit > budget:
+        if budget_limit > budget or (self.dp_plan is not None and budget_limit >= 0):
             self._batch_budget = (drafts, non_drafts, budget_limit)
             budget = budget_limit
         return num_non_draft_tokens + budget

@@ -51,6 +51,27 @@ vllm serve MiMo-V2.5-Pro-FP4-DFlash \
 
 Set `enable_adaptive_verification: false` to verify the full block for every request.
 
+## Joint graph selection across data-parallel ranks
+
+With DSpark and adaptive verification enabled, add
+`"enable_dp_joint_verification": true` to the speculative config to let
+data-parallel ranks compare smaller shared decode graphs. This is off by default.
+For example, if two ranks request 8 and 17 tokens, the normal dispatch may
+pad both to 24. A 16-token graph can save time on both ranks at the expense
+of one draft on the second rank.
+
+Each rank estimates outputs after refilling its local budget. The group
+maximizes the sum of expected outputs divided by the slowest predicted step
+time. Ties keep the original graph. Unequal token counts can cost one extra
+CPU all-reduce per step. Measure throughput and inter-token latency with
+the option on and off for your workload.
+
+This requires MoE data parallelism with TP, PP and context parallel sizes
+of one, without LoRA or fault tolerance. All ranks must run eligible
+decode-only batches with drafts and matching variable-length FULL graphs.
+Dummy steps, structured outputs, microbatching and mixed batches retain
+the usual DP dispatch.
+
 ## Draft early exit
 
 Adaptive verification limits how many draft tokens are verified, but the drafter still produces all `num_speculative_tokens`. With `draft_early_exit`, an autoregressive drafter (EAGLE, MTP) also stops drafting once the next position is not worth its cost. The decision is made on the GPU, once per step for the whole batch. It is off by default. To use it:

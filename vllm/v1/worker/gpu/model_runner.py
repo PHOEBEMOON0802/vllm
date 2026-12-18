@@ -1343,6 +1343,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ):
                 self._dummy_run(**batch, skip_eplb=True)
         self.adaptive_verification.set_initial_cost_curves(timings)
+        self.adaptive_verification.configure_dp_graphs(
+            self.vllm_config, self.cudagraph_manager.graphs
+        )
 
     def _remove_request(self, req_id: str) -> bool:
         # Call model_state.remove_request *before* req_states.remove_request
@@ -2043,6 +2046,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
+            av_plan=(
+                self.adaptive_verification.dp_plan
+                if self.adaptive_verification is not None
+                and batch_req_state is not None
+                and not batch_req_state.has_prefill
+                and batch_req_state.num_draft_tokens_np is not None
+                and not scheduler_output.has_structured_output_requests
+                else None
+            ),
         )
 
         if batch_desc.num_tokens == 0:

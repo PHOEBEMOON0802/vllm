@@ -16,6 +16,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
     CudaGraphManager,
 )
+from vllm.v1.worker.gpu.spec_decode.dp_graph import VerificationPlan
 from vllm.v1.worker.ubatch_utils import check_ubatch_thresholds, get_num_ubatches
 
 
@@ -60,6 +61,7 @@ def sync_cudagraph_and_dp_padding(
     allow_ubatching: bool = False,
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
+    av_plan: VerificationPlan | None = None,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Coordinates the batch descriptor and DP padding across all ranks.
 
@@ -74,7 +76,21 @@ def sync_cudagraph_and_dp_padding(
     tensor[4][dp_rank] = int(allow_ubatching)
     tensor[5][dp_rank] = num_reqs
     tensor[6][dp_rank] = int(allow_skip_drafts)
-    if should_skip_dp_coordination():
+    skip_coordination = should_skip_dp_coordination()
+    # Mutually exclusive dispatch votes: 1 for microbatching, 0 for neither,
+    # or the negative graph count for joint verification. All ranks must
+    # agree on the payload shape before entering the second collective.
+    if (
+        av_plan is not None
+        and not skip_coordination
+        and not allow_ubatching
+        and not allow_skip_drafts
+        and desired_batch_desc.cg_mode == CUDAGraphMode.FULL
+        and desired_batch_desc.max_query_len is not None
+        and max_query_len is not None
+    ):
+        tensor[4][dp_rank] = -av_plan.graphs.size
+    if skip_coordination:
         tensor[:] = tensor[:, dp_rank, None].clone()
     else:
         get_dp_group().cpu_all_reduce_(tensor)
@@ -101,7 +117,7 @@ def sync_cudagraph_and_dp_padding(
     cg_mode_across_dp = tensor[1]
     uniform_token_counts_across_dp = tensor[2]
     max_query_lens_across_dp = tensor[3]
-    allow_ubatching_across_dp = tensor[4]
+    dispatch_votes = tensor[4]
     num_reqs_across_dp = tensor[5]
     allow_skip_drafts_across_dp = tensor[6]
     skip_drafts = bool(torch.all(allow_skip_drafts_across_dp == 1))
@@ -125,7 +141,7 @@ def sync_cudagraph_and_dp_padding(
         return synced_desc, None
 
     synced_num_reqs = int(num_reqs_across_dp.max())
-    if torch.all(allow_ubatching_across_dp == 1):
+    if torch.all(dispatch_votes == 1):
         # This rank voted too, so its caller passed a config.
         assert parallel_config is not None
         # A uniform decode only if every rank runs the same uniform query
@@ -192,9 +208,17 @@ def sync_cudagraph_and_dp_padding(
         # Every rank needs the same token padding for EP.
         # PIECEWISE descriptors still have no request padding.
         # num_active_loras is per-rank and doesn't need cross-rank agreement.
+        synced_tokens = int(num_tokens_across_dp.max())
+        if av_plan is not None and torch.all(dispatch_votes == -av_plan.graphs.size):
+            selected = av_plan.choose(
+                num_tokens_across_dp, dp_rank, get_dp_group().cpu_all_reduce_
+            )
+            if selected < synced_tokens:
+                synced_tokens = selected
+                synced_uniform_token_count = None
         synced_desc = cudagraph_manager.dispatch(
             synced_num_reqs,
-            int(num_tokens_across_dp.max()),
+            synced_tokens,
             synced_uniform_token_count,
             num_active_loras=num_active_loras,
             max_query_len=synced_max_query_len,
@@ -244,6 +268,7 @@ def dispatch_cg_and_sync_dp(
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
     dp_sync_state: DPSyncState | None = None,
+    av_plan: VerificationPlan | None = None,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Pick a cudagraph descriptor for this batch, agreeing it across DP ranks.
 
@@ -279,6 +304,7 @@ def dispatch_cg_and_sync_dp(
         allow_skip_drafts: Whether this rank allows skipping drafts, because
             none of its requests can use this step's drafts. Agreed across ranks
             (all must allow it) into `DPSyncState.skip_drafts`.
+        av_plan: Local expected outputs and costs for joint graph selection.
         dp_sync_state: Agreement from a prior dispatch over this same batch, to reuse.
             Must come from a batch with this same padded `num_tokens` and the
             same `uniform_token_count`; `num_reqs` may differ, as neither
@@ -366,4 +392,5 @@ def dispatch_cg_and_sync_dp(
         allow_ubatching=allow_ubatching,
         uniform_decode=uniform_decode,
         allow_skip_drafts=allow_skip_drafts,
+        av_plan=av_plan,
     )
